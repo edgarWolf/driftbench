@@ -32,7 +32,7 @@ class CurveGenerator(DataGenerator):
         Args:
             p (func): The polynomial to fit.
             w0 (list-like): The initial guess.
-            max_fit_attemps (int): The maxmium number of attempts to refit a curve, if optimization didn't succeed.
+            max_fit_attempts (int): Maximum additional minimizations after a failed initial fit.
             vectorize (bool): Whether to vectorize the optimization over multiple latent information instances.
         """
         self.solver = JaxCurveGenerationSolver(

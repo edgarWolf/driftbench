@@ -70,28 +70,32 @@ omit the scale, set it to `0.0` explicitly.
 
 ## Vectorized Curve Generation
 
-The curve generation process can be significantly accelerated by using vectorized computation. 
-By default, `driftbench` uses JAX's `vmap` (vectorized map) to parallelize the optimization 
-across all latent information instances simultaneously, resulting in much faster curve generation 
-compared to sequential computation.
+By default, `driftbench` uses JAX's `vmap` and `jit` to batch independent BFGS
+fits. Individual fits and retries run in compiled JAX code. Vectorized fallback uses
+host-side orchestration for the unresolved curves.
 
-### Performance Comparison
+| Mode | Initialization | Use case |
+|------|----------------|----------|
+| **Vectorized** (default) | Every curve starts from `w0` | Batched generation, especially on accelerators |
+| **Sequential** | Previous curve's result | Warm-starting and progress callbacks |
 
-| Mode | Description | Use Case |
-|------|-------------|----------|
-| **Vectorized** (default) | Optimizes all curves in parallel using `vmap` and `jit` | Large datasets, production use |
-| **Sequential** | Optimizes curves one-by-one, using previous solution as starting point | Debugging, progress tracking, improved stability |
+`CurveGenerator(..., max_fit_attempts=100)` permits up to 100 additional BFGS
+minimizations after an initial failure. Vectorized mode performs up to three total
+batched attempts, then retries only unresolved curves individually using the
+remaining budget. Each fallback starts from the nearest successful predecessor;
+a leading failure uses the first following success. Recovered curves can seed later
+failures. If no curve has succeeded, fallback continues from the curve's own failed
+coefficients. Successful batch results remain unchanged.
 
-The vectorized mode is typically **orders of magnitude faster** for large datasets because:
+Sequential mode first resets a failed warm start to `w0`, then continues from
+subsequent failed results. Exhausting the budget still returns coefficients.
+After a solve, `generator.solver.success_mask` reports BFGS convergence and
+`generator.solver.attempts` counts total minimizations per curve, including the
+initial fit. Convergence does not guarantee zero residual for inconsistent constraints.
 
-1. JAX compiles the optimization function only once for all instances
-2. Operations are batched and executed in parallel on the hardware (CPU/GPU)
-3. Memory access patterns are optimized for vectorized operations
-
-However, sequential mode can provide **more stable results** because it uses the solution 
-from the previous curve as the starting point for the next optimization. This warm-starting 
-approach can lead to smoother transitions across the execution dimension, especially when 
-curves are expected to have similar coefficients.
+The two modes can reach different solutions for nonlinear functions because their
+initial guesses differ. Neither guarantees smooth coefficient transitions. The
+fallback uses the same differentiable objective.
 
 ### Using Vectorized Mode
 
@@ -100,7 +104,7 @@ Vectorized computation is enabled by default when using `sample_curves`:
 ```python
 from driftbench.data_generation.sample import sample_curves
 
-# Vectorized mode is used by default - fast computation
+# Vectorized mode is used by default
 coefficients, latent_information, curves = sample_curves(dataset["example"])
 
 # Explicitly enable vectorized mode
@@ -109,12 +113,12 @@ coefficients, latent_information, curves = sample_curves(dataset["example"], vec
 
 ### Using Sequential Mode
 
-To use sequential mode with better stability, set `vectorize=False` in `sample_curves`:
+To use sequential warm-starting, set `vectorize=False` in `sample_curves`:
 
 ```python
 from driftbench.data_generation.sample import sample_curves
 
-# Sequential mode - slower but more stable results
+# Sequential mode with warm-starting
 coefficients, latent_information, curves = sample_curves(dataset["example"], vectorize=False)
 
 # With a callback to track progress
@@ -133,13 +137,9 @@ coefficients, latent_information, curves = sample_curves(
     When using vectorized mode, the callback is ignored since all curves are computed 
     simultaneously.
 
-### When to Use Each Mode
+### Choosing a Mode
 
-- **Vectorized mode** (default): Use this for production workloads and when generating 
-  large numbers of curves where speed is the priority.
-  
-- **Sequential mode**: Use this when you need to:
-    - Achieve more stable optimization results with smooth coefficient transitions
-    - Debug the optimization process
-    - Monitor progress with a callback function
-    - Investigate individual curve fitting issues
+Use vectorized mode for batched generation and benchmark it on your target hardware.
+Use sequential mode when warm-starting helps your function or when you need a
+per-curve progress callback. `vectorize` is keyword-only in `sample_curves`; the
+original positional `callback` argument is preserved.

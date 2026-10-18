@@ -10,8 +10,9 @@ def sample_curves(
     w0=None,
     random_state=2024,
     measurement_scale=None,
-    vectorize=True,
     callback=None,
+    *,
+    vectorize=True,
 ):
     """
     Samples synthetic curves given a dataset specification.
