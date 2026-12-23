@@ -7,6 +7,8 @@ from driftbench.drift_detection.metrics import (
     DistanceScore,
     ContinousSegmentRewardScore,
     OverlapScore,
+    SoftOverlapScore,
+    SoftTAUC,
     TemporalAUC,
 )
 
@@ -289,3 +291,43 @@ class TestTemporalAUC(unittest.TestCase):
         score2 = TemporalAUC(rule="step")(prediction, targets)
         self.assertTrue(score2 > score1)
         self.assertTrue(0 <= score2 <= 1)
+
+
+class TestTemporalCurves(unittest.TestCase):
+    def assert_matches_reference(self, prediction, targets):
+        thresholds = np.sort(np.append(np.unique(prediction), np.inf))
+        binary = [(prediction >= threshold).astype(int) for threshold in thresholds]
+        fpr = np.array([row[targets == 0].mean() for row in binary])
+        for metric, overlap in [(TemporalAUC, OverlapScore()), (SoftTAUC, SoftOverlapScore())]:
+            with self.subTest(metric=metric.__name__, prediction=prediction, targets=targets):
+                expected = np.array([overlap(row, targets) for row in binary])
+                actual_thresholds, actual_fpr, actual = metric()(prediction, targets, return_scores=True)
+                np.testing.assert_array_equal(actual_thresholds, thresholds)
+                np.testing.assert_array_equal(actual_fpr, fpr)
+                np.testing.assert_allclose(actual, expected, rtol=1e-14)
+                step = np.sum(-np.diff(fpr) * expected[1:])
+                trapez = np.trapz(expected[::-1], fpr[::-1])
+                self.assertAlmostEqual(metric("step")(prediction, targets), step)
+                self.assertAlmostEqual(metric("trapez")(prediction, targets), trapez)
+
+    def test_fragmented_and_shared_runs(self):
+        self.assert_matches_reference(
+            np.array([0, 3, 3, 1, 2, 1, 3, 3, 3, 3, 1, 0]),
+            np.array([0, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0]),
+        )
+
+    def test_positive_at_both_ends(self):
+        prediction = np.array([3, 1, 2, 0, 0, 3, 2, 3])
+        self.assert_matches_reference(prediction, np.array([0, 1, 1, 1, 0, 1, 0, 0]))
+        self.assert_matches_reference(prediction, np.array([1, 1, 0, 0, 1, 0, 0, 1]))
+
+    def test_nonfinite_thresholds(self):
+        self.assert_matches_reference(
+            np.array([np.nan, 1, np.inf, -np.inf, 1]),
+            np.array([0, 1, 0, 1, 0]),
+        )
+
+    def test_random_curves(self):
+        rng = np.random.default_rng(42)
+        for _ in range(25):
+            self.assert_matches_reference(rng.integers(0, 8, 24), rng.integers(0, 2, 24))

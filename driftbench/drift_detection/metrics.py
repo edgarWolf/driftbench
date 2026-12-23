@@ -103,6 +103,102 @@ class OverlapScore(Metric):
         return np.mean(scores)
 
 
+def _counts(ranks, levels):
+    """Count samples with rank >= each level using a reverse cumulative histogram."""
+    histogram = np.bincount(ranks, minlength=levels.size + 1)
+    return histogram[:0:-1].cumsum()[::-1]
+
+
+def _run_lengths(ranks, levels):
+    """Length of the leading positive run at every threshold."""
+    # A prefix stays positive up to the lowest rank seen in that prefix.
+    return _counts(np.minimum.accumulate(ranks), levels)
+
+
+def _reversed_target_overlap(ranks, levels, lo, hi):
+    """Soft overlap when find_drift_segments pairs a later start with an earlier end."""
+    # Only runs containing either endpoint can overlap a reversed target.
+    # A single run fills its span. Two distinct runs leave a gap between them.
+    left = _run_lengths(ranks[:lo + 1][::-1], levels)
+    right = _run_lengths(ranks[hi:], levels)
+    middle = ranks[lo:hi + 1]
+    covered = _run_lengths(middle, levels) + _run_lengths(middle[::-1], levels)
+    span = left + right + hi - lo - 1
+    separate = (left > 0) & (right > 0) & (levels > middle.min())
+    score = np.maximum(left, right) > 0
+    return np.where(separate, (left + right + covered - 2) / span, score)
+
+
+def _overlap_curve(ranks, levels, segments, *, soft):
+    """Evaluate all thresholds together, using linear space in the series length."""
+    if not segments:
+        return np.full(levels.size, np.nan)
+
+    # Preserve find_drift_segments' pairing when both ends are positive but
+    # the series contains a gap. Each start is paired with the preceding end.
+    reversed_runs = slice(ranks.min(), min(ranks[0], ranks[-1]))
+    gap_levels = levels[reversed_runs]
+    total = np.zeros(levels.size)
+    weight = np.zeros(levels.size, dtype=int)
+    for start, end in segments:
+        if start > end:
+            if soft:
+                score = _reversed_target_overlap(ranks, levels, end, start)
+                score[reversed_runs] = 0
+                total += score
+            continue
+
+        inside = ranks[start:end + 1]
+        hits = _counts(inside, levels)
+        left = np.maximum(0, _run_lengths(ranks[:start + 1][::-1], levels) - 1)
+        right = np.maximum(0, _run_lengths(ranks[end:], levels) - 1)
+        length = inside.size
+
+        if soft:
+            extension = left + right
+            score = (hits + extension) / (length + extension)
+            if gap_levels.size:
+                # A reversed run contributes the negative length of the gap,
+                # including contiguous negatives just outside the target.
+                before = np.searchsorted(np.maximum.accumulate(ranks[:start][::-1]), gap_levels)
+                after = np.searchsorted(np.maximum.accumulate(ranks[end + 1:]), gap_levels)
+                gap_hits = hits[reversed_runs]
+                score[reversed_runs] = np.where(gap_hits > 0, (gap_hits - length - before - after) / length, 0)
+            total += score
+        else:
+            # Each adjacent positive pair reduces the number of runs by one.
+            # OverlapScore uses the first run's span for all intersections,
+            # so only a single run can extend that span on the right.
+            runs = hits - _counts(np.minimum(inside[:-1], inside[1:]), levels)
+            total += hits / (length + left + np.where(runs == 1, right, 0))
+            weight += np.maximum(1, runs)
+
+    if soft:
+        return total / len(segments)
+    total[reversed_runs] = 0
+    return total / np.maximum(weight, 1)
+
+
+def _temporal_auc(prediction, targets, rule, return_scores, *, soft):
+    prediction = np.asarray(prediction)
+    thresholds = np.append(np.unique(prediction), np.inf)
+    thresholds.sort()
+    # Rank is the number of thresholds passed by a sample, including ties.
+    levels = np.arange(1, thresholds.size + 1)
+    ranks = np.searchsorted(thresholds, prediction, side="right")
+    ranks[np.isnan(prediction)] = 0
+    negatives = ranks[targets == 0]
+    fpr = _counts(negatives, levels) / negatives.size
+    overlap = _overlap_curve(ranks, levels, find_drift_segments(targets), soft=soft)
+
+    if return_scores:
+        return thresholds, fpr, overlap
+    if rule == "trapez":
+        return metrics.auc(fpr, overlap)
+    if rule == "step":
+        return np.sum(np.diff(fpr[::-1]) * overlap[::-1][:-1])
+
+
 class TemporalAUC(Metric):
     """The temporal area under the curve."""
     _supported_integration_rules = ["step", "trapez"]
@@ -117,24 +213,7 @@ class TemporalAUC(Metric):
         return rule in TemporalAUC._supported_integration_rules
 
     def __call__(self, prediction, targets, return_scores=False):
-        overlap_score = OverlapScore()
-        thresholds = np.unique(prediction)
-        thresholds = np.append(thresholds, np.inf)
-        thresholds.sort()
-        scores = np.zeros((thresholds.shape[0], 2))
-        for i, threshold in enumerate(thresholds):
-            bin_predictions = (prediction >= threshold).astype(int)
-            fpr = (bin_predictions[targets == 0] == 1).sum() / (targets == 0).sum()
-            scores[i] = [overlap_score(bin_predictions, targets), fpr]
-        os, fpr = scores[:, 0], scores[:, 1]
-
-        if return_scores:
-            return thresholds, fpr, os
-
-        if self.rule == "trapez":
-            return metrics.auc(fpr, os)
-        elif self.rule == "step":
-            return np.sum(np.diff(fpr[::-1]) * os[::-1][:-1])
+        return _temporal_auc(prediction, targets, self.rule, return_scores, soft=False)
 
     @property
     def name(self):
@@ -169,24 +248,7 @@ class SoftTAUC(Metric):
         self.rule = rule
 
     def __call__(self, prediction, targets, return_scores=False):
-        overlap_score = SoftOverlapScore()
-        thresholds = np.unique(prediction)
-        thresholds = np.append(thresholds, np.inf)
-        thresholds.sort()
-        scores = np.zeros((thresholds.shape[0], 2))
-        for i, threshold in enumerate(thresholds):
-            bin_predictions = (prediction >= threshold).astype(int)
-            fpr = (bin_predictions[targets == 0] == 1).sum() / (targets == 0).sum()
-            scores[i] = [overlap_score(bin_predictions, targets), fpr]
-        os, fpr = scores[:, 0], scores[:, 1]
-
-        if return_scores:
-            return thresholds, fpr, os
-
-        if self.rule == "trapez":
-            return metrics.auc(fpr, os)
-        elif self.rule == "step":
-            return np.sum(np.diff(fpr[::-1]) * os[::-1][:-1])
+        return _temporal_auc(prediction, targets, self.rule, return_scores, soft=True)
 
 
 class AUC(Metric):
