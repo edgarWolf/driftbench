@@ -249,3 +249,32 @@ class TestSampleCurves(unittest.TestCase):
         coefficients, _, curves = sample_curves(dataset["example"], w0=w0, f=f)
         self.assertTupleEqual(coefficients.shape, (10, 4))
         self.assertTupleEqual(curves.shape, (10, 10))
+
+    def test_sample_curves_evaluates_each_curve_with_its_coefficients(self):
+        input = """
+        example:
+          N: 10
+          dimensions: 15
+          latent_information:
+            !LatentInformation
+            y0: [0, 8, 64]
+            x0: [0, 2, 4]
+            y1: [3, 27]
+            x1: [1, 3]
+            y2: [12]
+            x2: [2]
+        """
+
+        def f(w, x):
+            return w[0] * x ** 3 + w[1] * x ** 2 + w[2] * x + w[3]
+
+        dataset = load_dataset_specification_from_yaml(input)
+        xs = np.linspace(0, 4, 15)
+        for vectorize in (True, False):
+            with self.subTest(vectorize=vectorize):
+                coefficients, _, curves = sample_curves(
+                    dataset["example"], w0=np.zeros(4), f=f, measurement_scale=0.0, vectorize=vectorize
+                )
+                expected = np.array([f(w, xs) for w in np.asarray(coefficients)])
+                self.assertTupleEqual(curves.shape, (10, 15))
+                self.assertTrue(np.allclose(curves, expected, rtol=1e-10, atol=1e-10))

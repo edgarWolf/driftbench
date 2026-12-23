@@ -60,7 +60,8 @@ def sample_curves(
     )
     x_min, x_max = int(np.min(x_range)), int(np.max(x_range))
     xs = np.linspace(x_min, x_max, dimensions)
-    curves = np.array([func(w_i, xs) for w_i in w])
+    # Evaluating a curve is independent of all other curves, so batch it for both solving modes.
+    curves = np.asarray(jax.vmap(func, in_axes=(0, None))(w, xs))
     # Apply a default noise of 5% of the mean of the sampled curves
     if measurement_scale is None:
         scale = 0.05 * np.mean(curves)
