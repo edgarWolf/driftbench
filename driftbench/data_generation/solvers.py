@@ -73,13 +73,11 @@ class JaxCurveGenerationSolver(Solver):
             ))
 
     def _latents_to_array(self, latents):
-        l_x0_mat = jnp.array([latent.x0 for latent in latents])
-        l_x1_mat = jnp.array([latent.x1 for latent in latents])
-        l_x2_mat = jnp.array([latent.x2 for latent in latents])
-        l_y0_mat = jnp.array([latent.y0 for latent in latents])
-        l_y1_mat = jnp.array([latent.y1 for latent in latents])
-        l_y2_mat = jnp.array([latent.y2 for latent in latents])
-        return l_x0_mat, l_x1_mat, l_x2_mat, l_y0_mat, l_y1_mat, l_y2_mat
+        # Build each matrix in NumPy first, since jnp.array inspects every list element in Python.
+        return tuple(
+            jnp.asarray(np.array([getattr(latent, name) for latent in latents]))
+            for name in ("x0", "x1", "x2", "y0", "y1", "y2")
+        )
 
     def _solve_sequentially(self, X, callback=None):
         coefficients, successes, attempts = [], [], []
