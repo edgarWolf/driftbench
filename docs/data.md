@@ -70,76 +70,18 @@ omit the scale, set it to `0.0` explicitly.
 
 ## Vectorized Curve Generation
 
-By default, `driftbench` uses JAX's `vmap` and `jit` to batch independent BFGS
-fits. Individual fits and retries run in compiled JAX code. Vectorized fallback uses
-host-side orchestration for the unresolved curves.
-
-| Mode | Initialization | Use case |
-|------|----------------|----------|
-| **Vectorized** (default) | Every curve starts from `w0` | Batched generation, especially on accelerators |
-| **Sequential** | Previous curve's result | Warm-starting and progress callbacks |
-
-`CurveGenerator(..., max_fit_attempts=100)` permits up to 100 additional BFGS
-minimizations after an initial failure. Vectorized mode performs up to three total
-batched attempts, then retries only unresolved curves individually using the
-remaining budget. Each fallback starts from the nearest successful predecessor;
-a leading failure uses the first following success. Recovered curves can seed later
-failures. If no curve has succeeded, fallback continues from the curve's own failed
-coefficients. Successful batch results remain unchanged.
-
-Sequential mode first resets a failed warm start to `w0`, then continues from
-subsequent failed results. Exhausting the budget still returns coefficients.
-After a solve, `generator.solver.success_mask` reports BFGS convergence and
-`generator.solver.attempts` counts total minimizations per curve, including the
-initial fit. Convergence does not guarantee zero residual for inconsistent constraints.
-
-The two modes can reach different solutions for nonlinear functions because their
-initial guesses differ. Neither guarantees smooth coefficient transitions. The
-fallback uses the same differentiable objective.
-
-### Using Vectorized Mode
-
-Vectorized computation is enabled by default when using `sample_curves`:
+By default, all curves are fitted at once using JAX's `vmap`, with each curve starting from the same initial
+guess `w0`. Alternatively, curves can be fitted one after another, where each fit starts from the solution of
+the previous curve. Use the `vectorize` parameter to switch between the two modes:
 
 ```python
-from driftbench.data_generation.sample import sample_curves
-
-# Vectorized mode is used by default
+# Vectorized (default)
 coefficients, latent_information, curves = sample_curves(dataset["example"])
 
-# Explicitly enable vectorized mode
-coefficients, latent_information, curves = sample_curves(dataset["example"], vectorize=True)
-```
-
-### Using Sequential Mode
-
-To use sequential warm-starting, set `vectorize=False` in `sample_curves`:
-
-```python
-from driftbench.data_generation.sample import sample_curves
-
-# Sequential mode with warm-starting
+# Sequential
 coefficients, latent_information, curves = sample_curves(dataset["example"], vectorize=False)
-
-# With a callback to track progress
-def progress_callback(i, solution):
-    print(f"Curve {i}: coefficients = {solution}")
-
-coefficients, latent_information, curves = sample_curves(
-    dataset["example"], 
-    vectorize=False, 
-    callback=progress_callback
-)
 ```
 
-!!! note
-    The `callback` parameter is only supported in sequential mode (`vectorize=False`). 
-    When using vectorized mode, the callback is ignored since all curves are computed 
-    simultaneously.
-
-### Choosing a Mode
-
-Use vectorized mode for batched generation and benchmark it on your target hardware.
-Use sequential mode when warm-starting helps your function or when you need a
-per-curve progress callback. `vectorize` is keyword-only in `sample_curves`; the
-original positional `callback` argument is preserved.
+We recommend the vectorized mode in most cases, especially for large datasets or when running on a GPU.
+Use the sequential mode if your function is hard to fit from `w0` alone and benefits from starting at the previous
+solution, or if you need the `callback` parameter to track progress, which is ignored in vectorized mode.
