@@ -67,3 +67,21 @@ coefficients, latent_information, curves = sample_curves(dataset["example"], mea
 By specifying a value for `measurement_scale` some gaussian noise with the specified scale is applied
 on each value for every curve. By default, $5\%$ of the mean of the curves is used. If you want to
 omit the scale, set it to `0.0` explicitly.
+
+## Vectorized Curve Generation
+
+By default, all curves are fitted at once using JAX's `vmap`, with each curve starting from the same initial
+guess `w0`. Alternatively, curves can be fitted one after another, where each fit starts from the solution of
+the previous curve. Use the `vectorize` parameter to switch between the two modes:
+
+```python
+# Vectorized (default)
+coefficients, latent_information, curves = sample_curves(dataset["example"])
+
+# Sequential
+coefficients, latent_information, curves = sample_curves(dataset["example"], vectorize=False)
+```
+
+We recommend the vectorized mode in most cases, especially for large datasets or when running on a GPU.
+Use the sequential mode if your function is hard to fit from `w0` alone and benefits from starting at the previous
+solution, or if you need the `callback` parameter to track progress, which is ignored in vectorized mode.
