@@ -190,5 +190,5 @@ class AUC(Metric):
     """The area under the curve."""
 
     def __call__(self, prediction, target):
-        prediction = np.nan_to_num(prediction, 0)
+        prediction = np.nan_to_num(prediction, nan=0)
         return metrics.roc_auc_score(target, prediction)

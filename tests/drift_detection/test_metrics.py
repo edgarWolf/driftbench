@@ -7,6 +7,7 @@ from driftbench.drift_detection.helpers import (
     has_overlap,
 )
 from driftbench.drift_detection.metrics import (
+    AUC,
     JaccardScore,
     JaccardOverThresholdScore,
     DistanceScore,
@@ -391,3 +392,19 @@ class TestTemporalCurves(unittest.TestCase):
         rng = np.random.default_rng(42)
         for _ in range(25):
             self.assert_matches_reference(rng.integers(0, 8, 24), rng.integers(0, 2, 24))
+
+
+class TestAUC(unittest.TestCase):
+    def test_nan_is_treated_as_zero(self):
+        prediction = np.array([np.nan, 0.2, 0.9, -0.4])
+        targets = np.array([0, 0, 1, 1])
+        expected = AUC()(np.array([0, 0.2, 0.9, -0.4]), targets)
+        self.assertEqual(expected, AUC()(prediction, targets))
+
+    def test_prediction_is_not_modified(self):
+        prediction = np.array([np.nan, 0.2, 0.9, 0.4])
+        original = prediction.copy()
+        # Some detectors return read-only arrays, depending on the pandas version.
+        prediction.flags.writeable = False
+        self.assertEqual(1.0, AUC()(prediction, np.array([0, 0, 1, 1])))
+        np.testing.assert_array_equal(original, prediction)
