@@ -374,6 +374,13 @@ class TestTemporalCurves(unittest.TestCase):
         self.assert_matches_reference(prediction, np.array([0, 1, 1, 1, 0, 1, 0, 0]))
         self.assert_matches_reference(prediction, np.array([1, 1, 0, 0, 1, 0, 0, 1]))
 
+    def test_positive_at_both_ends_does_not_affect_detected_drift(self):
+        prediction = np.array([1, 0, 1, 1, 1, 0, 1])
+        targets = np.array([0, 0, 1, 1, 1, 0, 0])
+        for overlap_score in [OverlapScore(), SoftOverlapScore()]:
+            self.assertEqual(1.0, overlap_score(prediction, targets))
+            self.assertEqual(1.0, overlap_score(prediction, prediction))
+
     def test_nonfinite_thresholds(self):
         self.assert_matches_reference(
             np.array([np.nan, 1, np.inf, -np.inf, 1]),

@@ -6,7 +6,7 @@ class ThresholdSweep:
     Views a prediction at every threshold at once, instead of binarizing it for each threshold.
 
     Each sample is replaced by its rank, the number of thresholds it reaches. A sample is hence
-    positive at a threshold exactly if its rank is at least the level (1, 2, ...) of this threshold.
+    positive at the k-th threshold exactly if its rank is at least k.
     All methods take the ranks of some part of the series and return one value per threshold.
     """
 
@@ -21,40 +21,25 @@ class ThresholdSweep:
         if thresholds is None:
             thresholds = np.sort(np.append(np.unique(prediction), np.inf))
         self.thresholds = np.asarray(thresholds)
-        self.levels = np.arange(1, self.thresholds.size + 1)
         self.ranks = np.searchsorted(self.thresholds, prediction, side="right")
         self.ranks[np.isnan(prediction)] = 0
 
     def count_positives(self, ranks):
         """Counts the positive samples."""
-        histogram = np.bincount(ranks, minlength=self.levels.size + 1)
+        histogram = np.bincount(ranks, minlength=self.thresholds.size + 1)
         return histogram[:0:-1].cumsum()[::-1]
 
     def leading_positives(self, ranks):
         """Counts the positive samples before the first negative one."""
         return self.count_positives(np.minimum.accumulate(ranks))
 
-    def leading_negatives(self, ranks):
-        """Counts the negative samples before the first positive one."""
-        return ranks.size - self.count_positives(np.maximum.accumulate(ranks))
-
 
 def find_drift_segments(prediction):
-    # Handle case when no timestamp indicates drift
-    if np.all(prediction == 0):
-        return []
-    # Handle case when every timestep indicates drift
-    if np.all(prediction == 1):
-        return [(0, prediction.shape[0] - 1)]
-    diff = np.diff(prediction)
-    starts, ends = np.where(diff == 1)[0] + 1, np.where(diff == -1)[0]
-    # Handle case when drift is until end of prediction
-    if starts.shape[0] > ends.shape[0]:
-        return [(start, end) for start, end in zip(starts, ends)] + [(starts[-1], prediction.shape[0] - 1)]
-    # Handle case when drift is right at the beginning of the prediction
-    if starts.shape[0] < ends.shape[0]:
-        return [(0, ends[0])] + [(start, end) for start, end in zip(starts, ends[1:])]
-    return [(start, end) for start, end in zip(starts, ends)]
+    # Pad with zeros, so that drifts at the first or last timestep have a start and an end as well.
+    is_drift = np.concatenate([[0], np.asarray(prediction) == 1, [0]])
+    diff = np.diff(is_drift)
+    starts, ends = np.where(diff == 1)[0], np.where(diff == -1)[0] - 1
+    return list(zip(starts, ends))
 
 
 def transform_drift_segments_into_binary(drift_segments, input_len):
