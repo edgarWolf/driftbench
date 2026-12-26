@@ -7,9 +7,8 @@ from abc import (
 import numpy as np
 from sklearn import metrics
 from driftbench.drift_detection.helpers import (
+    ThresholdSweep,
     find_drift_segments,
-    find_evaluation_segments,
-    has_overlap,
 )
 
 
@@ -81,174 +80,141 @@ class ContinousSegmentRewardScore(RewardScore):
         return pred_reward / max_reward
 
 
-class OverlapScore(Metric):
+class BaseOverlapScore(Metric):
+    """
+    Base class for scores which measure how well a prediction overlaps the drift segments.
+
+    Subclasses define how a single drift segment is scored. This is done for all thresholds
+    of a `ThresholdSweep` at once, a binary prediction is the special case of one threshold.
+    """
+
     def __call__(self, prediction, targets):
-        drift_segments = find_drift_segments(targets)
-        pred_segments = find_drift_segments(prediction)
-        scores = []
-        for start, end in drift_segments:
-            # Go through all ground truth segments in isolation, as evaluation segments may overlap.
-            segment = find_evaluation_segments([(start, end)], pred_segments)
-            if not segment:
-                scores.append(0.0)
-            else:
-                # Always take the first one, since only one segment per drift segment is constructed
-                seg_start, seg_end = segment[0]
-                N = seg_end - seg_start + 1
-                for pred_start, pred_end in pred_segments:
-                    if has_overlap((seg_start, seg_end), (pred_start, pred_end)):
-                        overlap_start, overlap_end = np.max([start, pred_start]), np.min([end, pred_end])
-                        overlap_len = np.max([0, overlap_end - overlap_start + 1])
-                        scores.append(overlap_len / N)
-        return np.mean(scores)
+        """Scores a binary prediction."""
+        return self.score_thresholds(ThresholdSweep(prediction, thresholds=[1]), targets)[0]
+
+    def score_thresholds(self, sweep, targets):
+        """Scores the prediction at every threshold of the sweep, averaged over the drift segments."""
+        segments = find_drift_segments(targets)
+        if not segments:
+            return np.full(sweep.levels.size, np.nan)
+        totals, weights = zip(*(self._score_segment(sweep, start, end) for start, end in segments))
+        return sum(totals) / np.maximum(sum(weights), 1)
+
+    @abstractmethod
+    def _score_segment(self, sweep, start, end):
+        """Returns the summed scores of a drift segment and the number of scores, for each threshold."""
+
+    def _measure_overlap(self, sweep, start, end):
+        """Returns the positives inside the segment, and how far they extend to its left and right."""
+        ranks = sweep.ranks
+        hits = sweep.count_positives(ranks[start:end + 1])
+        left = np.maximum(sweep.leading_positives(ranks[start::-1]) - 1, 0)
+        right = np.maximum(sweep.leading_positives(ranks[end:]) - 1, 0)
+        return hits, left, right
+
+    def _is_reversed(self, sweep):
+        """
+        Returns the thresholds with a drift at both ends of the prediction, but not in between.
+
+        There, `find_drift_segments` pairs each start with the end of the preceding segment.
+        """
+        first, last = sweep.ranks[0], sweep.ranks[-1]
+        return (sweep.ranks.min() < sweep.levels) & (sweep.levels <= min(first, last))
 
 
-def _counts(ranks, levels):
-    """Count samples with rank >= each level using a reverse cumulative histogram."""
-    histogram = np.bincount(ranks, minlength=levels.size + 1)
-    return histogram[:0:-1].cumsum()[::-1]
+class OverlapScore(BaseOverlapScore):
+    """The overlap of each drift segment with the predicted segments, relative to their joint length."""
 
-
-def _run_lengths(ranks, levels):
-    """Length of the leading positive run at every threshold."""
-    # A prefix stays positive up to the lowest rank seen in that prefix.
-    return _counts(np.minimum.accumulate(ranks), levels)
-
-
-def _reversed_target_overlap(ranks, levels, lo, hi):
-    """Soft overlap when find_drift_segments pairs a later start with an earlier end."""
-    # Only runs containing either endpoint can overlap a reversed target.
-    # A single run fills its span. Two distinct runs leave a gap between them.
-    left = _run_lengths(ranks[:lo + 1][::-1], levels)
-    right = _run_lengths(ranks[hi:], levels)
-    middle = ranks[lo:hi + 1]
-    covered = _run_lengths(middle, levels) + _run_lengths(middle[::-1], levels)
-    span = left + right + hi - lo - 1
-    separate = (left > 0) & (right > 0) & (levels > middle.min())
-    score = np.maximum(left, right) > 0
-    return np.where(separate, (left + right + covered - 2) / span, score)
-
-
-def _overlap_curve(ranks, levels, segments, *, soft):
-    """Evaluate all thresholds together, using linear space in the series length."""
-    if not segments:
-        return np.full(levels.size, np.nan)
-
-    # Preserve find_drift_segments' pairing when both ends are positive but
-    # the series contains a gap. Each start is paired with the preceding end.
-    reversed_runs = slice(ranks.min(), min(ranks[0], ranks[-1]))
-    gap_levels = levels[reversed_runs]
-    total = np.zeros(levels.size)
-    weight = np.zeros(levels.size, dtype=int)
-    for start, end in segments:
+    def _score_segment(self, sweep, start, end):
         if start > end:
-            if soft:
-                score = _reversed_target_overlap(ranks, levels, end, start)
-                score[reversed_runs] = 0
-                total += score
-            continue
+            return np.zeros(sweep.levels.size), 0
+        hits, left, right = self._measure_overlap(sweep, start, end)
+        # Two adjacent positives belong to the same predicted segment.
+        inside = sweep.ranks[start:end + 1]
+        n_segments = hits - sweep.count_positives(np.minimum(inside[:-1], inside[1:]))
+        # Every predicted segment is scored relative to the span of the first one. Hence, the
+        # extension to the right only counts if there is no other predicted segment.
+        span = end - start + 1 + left + np.where(n_segments == 1, right, 0)
+        return np.where(self._is_reversed(sweep), 0, hits / span), np.maximum(n_segments, 1)
 
-        inside = ranks[start:end + 1]
-        hits = _counts(inside, levels)
-        left = np.maximum(0, _run_lengths(ranks[:start + 1][::-1], levels) - 1)
-        right = np.maximum(0, _run_lengths(ranks[end:], levels) - 1)
-        length = inside.size
 
-        if soft:
-            extension = left + right
-            score = (hits + extension) / (length + extension)
-            if gap_levels.size:
-                # A reversed run contributes the negative length of the gap,
-                # including contiguous negatives just outside the target.
-                before = np.searchsorted(np.maximum.accumulate(ranks[:start][::-1]), gap_levels)
-                after = np.searchsorted(np.maximum.accumulate(ranks[end + 1:]), gap_levels)
-                gap_hits = hits[reversed_runs]
-                score[reversed_runs] = np.where(gap_hits > 0, (gap_hits - length - before - after) / length, 0)
-            total += score
+class SoftOverlapScore(BaseOverlapScore):
+    """The share of drift in the span of a drift segment and all predicted segments overlapping it."""
+
+    def _score_segment(self, sweep, start, end):
+        if start > end:
+            score, reversed_score = self._score_reversed_segment(sweep, end, start), 0
         else:
-            # Each adjacent positive pair reduces the number of runs by one.
-            # OverlapScore uses the first run's span for all intersections,
-            # so only a single run can extend that span on the right.
-            runs = hits - _counts(np.minimum(inside[:-1], inside[1:]), levels)
-            total += hits / (length + left + np.where(runs == 1, right, 0))
-            weight += np.maximum(1, runs)
+            length = end - start + 1
+            hits, left, right = self._measure_overlap(sweep, start, end)
+            score = (hits + left + right) / (length + left + right)
+            # A reversed predicted segment contributes the negative length of the gap it spans.
+            gaps = (length - hits + sweep.leading_negatives(sweep.ranks[:start][::-1])
+                    + sweep.leading_negatives(sweep.ranks[end + 1:]))
+            reversed_score = np.where(hits > 0, -gaps / length, 0)
+        return np.where(self._is_reversed(sweep), reversed_score, score), 1
 
-    if soft:
-        return total / len(segments)
-    total[reversed_runs] = 0
-    return total / np.maximum(weight, 1)
-
-
-def _temporal_auc(prediction, targets, rule, return_scores, *, soft):
-    prediction = np.asarray(prediction)
-    thresholds = np.append(np.unique(prediction), np.inf)
-    thresholds.sort()
-    # Rank is the number of thresholds passed by a sample, including ties.
-    levels = np.arange(1, thresholds.size + 1)
-    ranks = np.searchsorted(thresholds, prediction, side="right")
-    ranks[np.isnan(prediction)] = 0
-    negatives = ranks[targets == 0]
-    fpr = _counts(negatives, levels) / negatives.size
-    overlap = _overlap_curve(ranks, levels, find_drift_segments(targets), soft=soft)
-
-    if return_scores:
-        return thresholds, fpr, overlap
-    if rule == "trapez":
-        return metrics.auc(fpr, overlap)
-    if rule == "step":
-        return np.sum(np.diff(fpr[::-1]) * overlap[::-1][:-1])
+    def _score_reversed_segment(self, sweep, first_end, last_start):
+        """Scores the segment given by drifts at both ends of the targets, see `_is_reversed`."""
+        ranks = sweep.ranks
+        between = ranks[first_end:last_start + 1]
+        # Only predicted segments containing one of the two bounds overlap.
+        left = sweep.leading_positives(ranks[first_end::-1])
+        right = sweep.leading_positives(ranks[last_start:])
+        covered = sweep.leading_positives(between) + sweep.leading_positives(between[::-1])
+        span = left + right + last_start - first_end - 1
+        is_split = (left > 0) & (right > 0) & (sweep.levels > between.min())
+        return np.where(is_split, (left + right + covered - 2) / span, (left > 0) | (right > 0))
 
 
 class TemporalAUC(Metric):
     """The temporal area under the curve."""
     _supported_integration_rules = ["step", "trapez"]
 
-    def __init__(self, rule="step"):
+    def __init__(self, rule="step", soft=False):
+        """
+        Args:
+            rule (str): The integration rule, either `step` or `trapez`.
+            soft (bool): Whether to use the `SoftOverlapScore` instead of the `OverlapScore`.
+        """
         if not self._is_valid_rule(rule):
             raise ValueError(
                 f"Unknown rule {rule}: Supported integration rules are {TemporalAUC._supported_integration_rules}.")
         self.rule = rule
+        self.soft = soft
 
     def _is_valid_rule(self, rule):
         return rule in TemporalAUC._supported_integration_rules
 
     def __call__(self, prediction, targets, return_scores=False):
-        return _temporal_auc(prediction, targets, self.rule, return_scores, soft=False)
+        sweep = ThresholdSweep(prediction)
+        negatives = sweep.ranks[targets == 0]
+        fpr = sweep.count_positives(negatives) / negatives.size
+        overlap_score = SoftOverlapScore() if self.soft else OverlapScore()
+        overlap = overlap_score.score_thresholds(sweep, targets)
+
+        if return_scores:
+            return sweep.thresholds, fpr, overlap
+
+        if self.rule == "trapez":
+            return metrics.auc(fpr, overlap)
+        elif self.rule == "step":
+            return np.sum(np.diff(fpr[::-1]) * overlap[::-1][:-1])
 
     @property
     def name(self):
-        return f'TAUC-{self.rule}'
+        return f"{'SoftTAUC' if self.soft else 'TAUC'}-{self.rule}"
 
 
-class SoftOverlapScore(Metric):
-    def __call__(self, prediction, targets):
-        drift_segments = find_drift_segments(targets)
-        pred_segments = find_drift_segments(prediction)
-        scores = []
-        for start, end in drift_segments:
-            # Go through all pred segments
-            T = [pred_segment for pred_segment in pred_segments if has_overlap(pred_segment, [start, end])]
-
-            b_min = min([ps[0] for ps in T] + [start])
-            b_max = max([ps[1] for ps in T] + [end])
-
-            overlap = sum([pred_segment[1]-pred_segment[0]+1 for pred_segment in T])
-            scores.append(overlap / (b_max - b_min+1))
-        return np.mean(scores)
-
-    def _compute_overlap(self, segment_a, segment_b):
-        return min([segment_a[1], segment_b[1]]) - max([segment_a[0], segment_b[0]])
-
-
-class SoftTAUC(Metric):
-    """A softened version of the TAUC."""
-    _supported_integration_rules = ["step", "trapez"]
+class SoftTAUC(TemporalAUC):
+    """A softened version of the TAUC, equivalent to `TemporalAUC` with `soft=True`."""
 
     def __init__(self, rule="step"):
-        self.rule = rule
+        super().__init__(rule=rule, soft=True)
 
-    def __call__(self, prediction, targets, return_scores=False):
-        return _temporal_auc(prediction, targets, self.rule, return_scores, soft=True)
+    @property
+    def name(self):
+        return "SoftTAUC"
 
 
 class AUC(Metric):

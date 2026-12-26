@@ -1,6 +1,44 @@
 import numpy as np
 
 
+class ThresholdSweep:
+    """
+    Views a prediction at every threshold at once, instead of binarizing it for each threshold.
+
+    Each sample is replaced by its rank, the number of thresholds it reaches. A sample is hence
+    positive at a threshold exactly if its rank is at least the level (1, 2, ...) of this threshold.
+    All methods take the ranks of some part of the series and return one value per threshold.
+    """
+
+    def __init__(self, prediction, thresholds=None):
+        """
+        Args:
+            prediction (list-like): The scores for each timestep. NaNs are negative at every threshold.
+            thresholds (list-like): The thresholds in ascending order. If not set, every distinct
+            score and infinity are used.
+        """
+        prediction = np.asarray(prediction)
+        if thresholds is None:
+            thresholds = np.sort(np.append(np.unique(prediction), np.inf))
+        self.thresholds = np.asarray(thresholds)
+        self.levels = np.arange(1, self.thresholds.size + 1)
+        self.ranks = np.searchsorted(self.thresholds, prediction, side="right")
+        self.ranks[np.isnan(prediction)] = 0
+
+    def count_positives(self, ranks):
+        """Counts the positive samples."""
+        histogram = np.bincount(ranks, minlength=self.levels.size + 1)
+        return histogram[:0:-1].cumsum()[::-1]
+
+    def leading_positives(self, ranks):
+        """Counts the positive samples before the first negative one."""
+        return self.count_positives(np.minimum.accumulate(ranks))
+
+    def leading_negatives(self, ranks):
+        """Counts the negative samples before the first positive one."""
+        return ranks.size - self.count_positives(np.maximum.accumulate(ranks))
+
+
 def find_drift_segments(prediction):
     # Handle case when no timestamp indicates drift
     if np.all(prediction == 0):

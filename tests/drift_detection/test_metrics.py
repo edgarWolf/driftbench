@@ -1,6 +1,11 @@
 import numpy as np
 import unittest
 
+from driftbench.drift_detection.helpers import (
+    find_drift_segments,
+    find_evaluation_segments,
+    has_overlap,
+)
 from driftbench.drift_detection.metrics import (
     JaccardScore,
     JaccardOverThresholdScore,
@@ -293,14 +298,62 @@ class TestTemporalAUC(unittest.TestCase):
         self.assertTrue(0 <= score2 <= 1)
 
 
+def reference_overlap(prediction, targets):
+    """Direct definition of the OverlapScore for one binary prediction."""
+    pred_segments = find_drift_segments(prediction)
+    scores = []
+    for start, end in find_drift_segments(targets):
+        segment = find_evaluation_segments([(start, end)], pred_segments)
+        if not segment:
+            scores.append(0.0)
+            continue
+        seg_start, seg_end = segment[0]
+        for pred_start, pred_end in pred_segments:
+            if has_overlap((seg_start, seg_end), (pred_start, pred_end)):
+                overlap = max(0, min(end, pred_end) - max(start, pred_start) + 1)
+                scores.append(overlap / (seg_end - seg_start + 1))
+    return np.mean(scores)
+
+
+def reference_soft_overlap(prediction, targets):
+    """Direct definition of the SoftOverlapScore for one binary prediction."""
+    scores = []
+    for segment in find_drift_segments(targets):
+        overlapping = [s for s in find_drift_segments(prediction) if has_overlap(s, segment)]
+        span_start = min([start for start, _ in overlapping] + [segment[0]])
+        span_end = max([end for _, end in overlapping] + [segment[1]])
+        scores.append(sum(end - start + 1 for start, end in overlapping) / (span_end - span_start + 1))
+    return np.mean(scores)
+
+
+class TestSoftParameter(unittest.TestCase):
+    def test_soft_tauc_equals_temporal_auc_with_soft(self):
+        prediction = np.array([0.1, 0.8, 0.3, 0.9, 0.4, 0.2])
+        targets = np.array([0, 1, 1, 1, 0, 0])
+        for rule in ["step", "trapez"]:
+            expected = TemporalAUC(rule, soft=True)(prediction, targets)
+            self.assertEqual(expected, SoftTAUC(rule)(prediction, targets))
+            self.assertNotEqual(expected, TemporalAUC(rule)(prediction, targets))
+
+    def test_names(self):
+        self.assertEqual("TAUC-step", TemporalAUC().name)
+        self.assertEqual("SoftTAUC-trapez", TemporalAUC("trapez", soft=True).name)
+        self.assertEqual("SoftTAUC", SoftTAUC().name)
+
+
 class TestTemporalCurves(unittest.TestCase):
     def assert_matches_reference(self, prediction, targets):
         thresholds = np.sort(np.append(np.unique(prediction), np.inf))
         binary = [(prediction >= threshold).astype(int) for threshold in thresholds]
         fpr = np.array([row[targets == 0].mean() for row in binary])
-        for metric, overlap in [(TemporalAUC, OverlapScore()), (SoftTAUC, SoftOverlapScore())]:
+        for metric, overlap_score, reference in [
+            (TemporalAUC, OverlapScore(), reference_overlap),
+            (SoftTAUC, SoftOverlapScore(), reference_soft_overlap),
+        ]:
             with self.subTest(metric=metric.__name__, prediction=prediction, targets=targets):
-                expected = np.array([overlap(row, targets) for row in binary])
+                expected = np.array([reference(row, targets) for row in binary])
+                single = [overlap_score(row, targets) for row in binary]
+                np.testing.assert_allclose(single, expected, rtol=1e-14)
                 actual_thresholds, actual_fpr, actual = metric()(prediction, targets, return_scores=True)
                 np.testing.assert_array_equal(actual_thresholds, thresholds)
                 np.testing.assert_array_equal(actual_fpr, fpr)
