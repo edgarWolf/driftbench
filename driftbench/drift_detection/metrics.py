@@ -121,8 +121,6 @@ class OverlapScore(BaseOverlapScore):
         # Two adjacent positives belong to the same predicted segment.
         inside = sweep.ranks[start:end + 1]
         n_segments = hits - sweep.count_positives(np.minimum(inside[:-1], inside[1:]))
-        # Every predicted segment is scored relative to the span of the first one. Hence, the
-        # extension to the right only counts if there is no other predicted segment.
         span = end - start + 1 + left + np.where(n_segments == 1, right, 0)
         return hits / span, np.maximum(n_segments, 1)
 
