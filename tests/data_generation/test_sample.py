@@ -2,7 +2,8 @@ import unittest
 import copy
 import numpy as np
 from driftbench.data_generation.loaders import load_dataset_specification_from_yaml
-from driftbench.data_generation.sample import sample_curves
+from driftbench.data_generation.latent_information import LatentInformation
+from driftbench.data_generation.sample import _generate_latent_information, sample_curves
 
 
 class TestSampleCurves(unittest.TestCase):
@@ -278,3 +279,18 @@ class TestSampleCurves(unittest.TestCase):
                 expected = np.array([f(w, xs) for w in np.asarray(coefficients)])
                 self.assertTupleEqual(curves.shape, (10, 15))
                 self.assertTrue(np.allclose(curves, expected, rtol=1e-10, atol=1e-10))
+
+    def test_random_numbers_are_drawn_in_fixed_order(self):
+        base = LatentInformation(
+            y0=np.array([0, 8]), x0=np.array([0, 2]),
+            y1=np.array([3]), x1=np.array([1]),
+            y2=np.array([12]), x2=np.array([2]),
+        )
+        specification = {"N": 2, "latent_information": base}
+        result = _generate_latent_information(specification, np.random.RandomState(42), x_scale=0.1, y_scale=1.0)
+        rng = np.random.RandomState(42)
+        for latent in result:
+            for name, scale in [("x0", 0.1), ("y0", 1.0), ("x1", 0.1), ("y1", 1.0), ("x2", 0.1), ("y2", 1.0)]:
+                with self.subTest(name=name):
+                    expected = getattr(base, name) + rng.normal(size=len(getattr(base, name)), scale=scale)
+                    np.testing.assert_array_equal(expected, getattr(latent, name))
