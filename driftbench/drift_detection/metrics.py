@@ -7,9 +7,8 @@ from abc import (
 import numpy as np
 from sklearn import metrics
 from driftbench.drift_detection.helpers import (
+    ThresholdSweep,
     find_drift_segments,
-    find_evaluation_segments,
-    has_overlap,
 )
 
 
@@ -81,117 +80,113 @@ class ContinousSegmentRewardScore(RewardScore):
         return pred_reward / max_reward
 
 
-class OverlapScore(Metric):
+class BaseOverlapScore(Metric):
+    """
+    Base class for scores which measure how well a prediction overlaps the drift segments.
+
+    Subclasses define how a single drift segment is scored. This is done for all thresholds
+    of a `ThresholdSweep` at once, a binary prediction is the special case of one threshold.
+    """
+
     def __call__(self, prediction, targets):
-        drift_segments = find_drift_segments(targets)
-        pred_segments = find_drift_segments(prediction)
-        scores = []
-        for start, end in drift_segments:
-            # Go through all ground truth segments in isolation, as evaluation segments may overlap.
-            segment = find_evaluation_segments([(start, end)], pred_segments)
-            if not segment:
-                scores.append(0.0)
-            else:
-                # Always take the first one, since only one segment per drift segment is constructed
-                seg_start, seg_end = segment[0]
-                N = seg_end - seg_start + 1
-                for pred_start, pred_end in pred_segments:
-                    if has_overlap((seg_start, seg_end), (pred_start, pred_end)):
-                        overlap_start, overlap_end = np.max([start, pred_start]), np.min([end, pred_end])
-                        overlap_len = np.max([0, overlap_end - overlap_start + 1])
-                        scores.append(overlap_len / N)
-        return np.mean(scores)
+        """Scores a binary prediction."""
+        return self.score_thresholds(ThresholdSweep(prediction, thresholds=[1]), targets)[0]
+
+    def score_thresholds(self, sweep, targets):
+        """Scores the prediction at every threshold of the sweep, averaged over the drift segments."""
+        segments = find_drift_segments(targets)
+        if not segments:
+            return np.full(sweep.thresholds.size, np.nan)
+        totals, weights = zip(*(self._score_segment(sweep, start, end) for start, end in segments))
+        return sum(totals) / np.maximum(sum(weights), 1)
+
+    @abstractmethod
+    def _score_segment(self, sweep, start, end):
+        """Returns the summed scores of a drift segment and the number of scores, for each threshold."""
+
+    def _measure_overlap(self, sweep, start, end):
+        """Returns the positives inside the segment, and how far they extend to its left and right."""
+        ranks = sweep.ranks
+        hits = sweep.count_positives(ranks[start:end + 1])
+        left = np.maximum(sweep.leading_positives(ranks[start::-1]) - 1, 0)
+        right = np.maximum(sweep.leading_positives(ranks[end:]) - 1, 0)
+        return hits, left, right
+
+
+class OverlapScore(BaseOverlapScore):
+    """The overlap of each drift segment with the predicted segments, relative to their joint length."""
+
+    def _score_segment(self, sweep, start, end):
+        hits, left, right = self._measure_overlap(sweep, start, end)
+        # Two adjacent positives belong to the same predicted segment.
+        inside = sweep.ranks[start:end + 1]
+        n_segments = hits - sweep.count_positives(np.minimum(inside[:-1], inside[1:]))
+        span = end - start + 1 + left + np.where(n_segments == 1, right, 0)
+        return hits / span, np.maximum(n_segments, 1)
+
+
+class SoftOverlapScore(BaseOverlapScore):
+    """The share of drift in the span of a drift segment and all predicted segments overlapping it."""
+
+    def _score_segment(self, sweep, start, end):
+        length = end - start + 1
+        hits, left, right = self._measure_overlap(sweep, start, end)
+        return (hits + left + right) / (length + left + right), 1
 
 
 class TemporalAUC(Metric):
     """The temporal area under the curve."""
     _supported_integration_rules = ["step", "trapez"]
 
-    def __init__(self, rule="step"):
+    def __init__(self, rule="step", soft=False):
+        """
+        Args:
+            rule (str): The integration rule, either `step` or `trapez`.
+            soft (bool): Whether to use the `SoftOverlapScore` instead of the `OverlapScore`.
+        """
         if not self._is_valid_rule(rule):
             raise ValueError(
                 f"Unknown rule {rule}: Supported integration rules are {TemporalAUC._supported_integration_rules}.")
         self.rule = rule
+        self.soft = soft
 
     def _is_valid_rule(self, rule):
         return rule in TemporalAUC._supported_integration_rules
 
     def __call__(self, prediction, targets, return_scores=False):
-        overlap_score = OverlapScore()
-        thresholds = np.unique(prediction)
-        thresholds = np.append(thresholds, np.inf)
-        thresholds.sort()
-        scores = np.zeros((thresholds.shape[0], 2))
-        for i, threshold in enumerate(thresholds):
-            bin_predictions = (prediction >= threshold).astype(int)
-            fpr = (bin_predictions[targets == 0] == 1).sum() / (targets == 0).sum()
-            scores[i] = [overlap_score(bin_predictions, targets), fpr]
-        os, fpr = scores[:, 0], scores[:, 1]
+        sweep = ThresholdSweep(prediction)
+        negatives = sweep.ranks[targets == 0]
+        fpr = sweep.count_positives(negatives) / negatives.size
+        overlap_score = SoftOverlapScore() if self.soft else OverlapScore()
+        overlap = overlap_score.score_thresholds(sweep, targets)
 
         if return_scores:
-            return thresholds, fpr, os
+            return sweep.thresholds, fpr, overlap
 
         if self.rule == "trapez":
-            return metrics.auc(fpr, os)
+            return metrics.auc(fpr, overlap)
         elif self.rule == "step":
-            return np.sum(np.diff(fpr[::-1]) * os[::-1][:-1])
+            return np.sum(np.diff(fpr[::-1]) * overlap[::-1][:-1])
 
     @property
     def name(self):
-        return f'TAUC-{self.rule}'
+        return f"{'SoftTAUC' if self.soft else 'TAUC'}-{self.rule}"
 
 
-class SoftOverlapScore(Metric):
-    def __call__(self, prediction, targets):
-        drift_segments = find_drift_segments(targets)
-        pred_segments = find_drift_segments(prediction)
-        scores = []
-        for start, end in drift_segments:
-            # Go through all pred segments
-            T = [pred_segment for pred_segment in pred_segments if has_overlap(pred_segment, [start, end])]
-
-            b_min = min([ps[0] for ps in T] + [start])
-            b_max = max([ps[1] for ps in T] + [end])
-
-            overlap = sum([pred_segment[1]-pred_segment[0]+1 for pred_segment in T])
-            scores.append(overlap / (b_max - b_min+1))
-        return np.mean(scores)
-
-    def _compute_overlap(self, segment_a, segment_b):
-        return min([segment_a[1], segment_b[1]]) - max([segment_a[0], segment_b[0]])
-
-
-class SoftTAUC(Metric):
-    """A softened version of the TAUC."""
-    _supported_integration_rules = ["step", "trapez"]
+class SoftTAUC(TemporalAUC):
+    """A softened version of the TAUC, equivalent to `TemporalAUC` with `soft=True`."""
 
     def __init__(self, rule="step"):
-        self.rule = rule
+        super().__init__(rule=rule, soft=True)
 
-    def __call__(self, prediction, targets, return_scores=False):
-        overlap_score = SoftOverlapScore()
-        thresholds = np.unique(prediction)
-        thresholds = np.append(thresholds, np.inf)
-        thresholds.sort()
-        scores = np.zeros((thresholds.shape[0], 2))
-        for i, threshold in enumerate(thresholds):
-            bin_predictions = (prediction >= threshold).astype(int)
-            fpr = (bin_predictions[targets == 0] == 1).sum() / (targets == 0).sum()
-            scores[i] = [overlap_score(bin_predictions, targets), fpr]
-        os, fpr = scores[:, 0], scores[:, 1]
-
-        if return_scores:
-            return thresholds, fpr, os
-
-        if self.rule == "trapez":
-            return metrics.auc(fpr, os)
-        elif self.rule == "step":
-            return np.sum(np.diff(fpr[::-1]) * os[::-1][:-1])
+    @property
+    def name(self):
+        return "SoftTAUC"
 
 
 class AUC(Metric):
     """The area under the curve."""
 
     def __call__(self, prediction, target):
-        prediction = np.nan_to_num(prediction, 0)
+        prediction = np.nan_to_num(prediction, nan=0)
         return metrics.roc_auc_score(target, prediction)

@@ -35,6 +35,18 @@ class TestFindDriftSegments(unittest.TestCase):
         actual = find_drift_segments(prediction)
         self.assertEqual(expected, actual)
 
+    def test_drift_at_beginning_and_end(self):
+        prediction = np.array([1, 0, 0, 1])
+        expected = [(0, 0), (3, 3)]
+        actual = find_drift_segments(prediction)
+        self.assertEqual(expected, actual)
+
+    def test_multiple_drift_segments_and_drift_at_beginning_and_end(self):
+        prediction = np.array([1, 1, 0, 1, 0, 0, 1, 1])
+        expected = [(0, 1), (3, 3), (6, 7)]
+        actual = find_drift_segments(prediction)
+        self.assertEqual(expected, actual)
+
     def test_multitple_drift_segments(self):
         prediction = np.array([0, 0, 1, 1, 0, 1, 1, 1, 0])
         expected = [(2, 3), (5, 7)]
