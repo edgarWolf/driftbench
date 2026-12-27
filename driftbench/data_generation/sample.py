@@ -80,11 +80,10 @@ def _generate_latent_information(dataset_specification, rng, x_scale, y_scale):
     for i in range(N):
         # Apply some random noise on the base values
         latent_dict = {}
-        for xi in xis:
+        for xi, yi in zip(xis, yis):
             latent_dict[xi] = getattr(base_latent_information, xi) + rng.normal(
                 size=len(getattr(base_latent_information, xi)), scale=x_scale
             )
-        for yi in yis:
             latent_dict[yi] = getattr(base_latent_information, yi) + rng.normal(
                 size=len(getattr(base_latent_information, yi)), scale=y_scale
             )
